@@ -33,6 +33,8 @@ pub enum LoadError {
     Decode(#[from] image::ImageError),
     #[error("Unsupported format: {0}")]
     UnsupportedFormat(String),
+    #[error("The file is protected by a password")]
+    Password,
     #[error("Task cancelled")]
     Cancelled,
 }
@@ -201,7 +203,7 @@ fn is_zune_supported(extension: &str) -> bool {
 // Image dimensions originate from a decoded image header and are far below
 // u32::MAX, so the usize -> u32 casts cannot truncate.
 #[allow(clippy::cast_possible_truncation)]
-fn load_with_zune(path: &Path) -> Result<LoadedImage, LoadError> {
+pub(crate) fn load_with_zune(path: &Path) -> Result<LoadedImage, LoadError> {
     let mut img = ZuneImage::open(path).map_err(|e| LoadError::UnsupportedFormat(e.to_string()))?;
 
     img.convert_color(ColorSpace::RGBA)
@@ -353,7 +355,7 @@ fn load_thumbnail_sync(path: &Path, max_size: u32) -> Result<LoadedImage, LoadEr
 
 /// Extract embedded EXIF thumbnail from JPEG files.
 /// Reads only a small portion of the file rather than decoding it fully.
-fn extract_exif_thumbnail(path: &Path, max_size: u32) -> Result<(u32, u32, Vec<u8>), LoadError> {
+pub(crate) fn extract_exif_thumbnail(path: &Path, max_size: u32) -> Result<(u32, u32, Vec<u8>), LoadError> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
 
@@ -504,7 +506,7 @@ fn find_tiff_header_offset(file: &mut File) -> Result<u64, LoadError> {
 // JPEG header/scaled dimensions are far below u32::MAX, so the usize -> u32
 // casts cannot truncate.
 #[allow(clippy::cast_possible_truncation)]
-fn decode_jpeg_scaled(path: &Path, max_size: u32) -> Result<(u32, u32, Vec<u8>), LoadError> {
+pub(crate) fn decode_jpeg_scaled(path: &Path, max_size: u32) -> Result<(u32, u32, Vec<u8>), LoadError> {
     // Read the JPEG file
     let mut file = File::open(path)?;
     let mut jpeg_data = Vec::new();
@@ -589,8 +591,8 @@ fn calculate_jpeg_scale(width: u32, height: u32, target: u32) -> ScalingFactor {
         }
     }
 
-    // If even 1/8 is too large, use 1/8 and resize after
-    ScalingFactor::ONE_EIGHTH
+    // The picture is smaller than the target
+    ScalingFactor::new(1, 1)
 }
 
 /// Decode and resize using zune, returns (width, height, `rgba_pixels`)
@@ -643,7 +645,7 @@ fn decode_and_resize_image(path: &Path, max_size: u32) -> Result<(u32, u32, Vec<
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn fast_resize_rgba(
+pub(crate) fn fast_resize_rgba(
     pixels: &[u8],
     src_width: u32,
     src_height: u32,
@@ -730,7 +732,7 @@ fn render_svg(tree: &usvg::Tree, w: u32, h: u32) -> Result<Vec<u8>, LoadError> {
     Ok(pixels)
 }
 
-fn load_svg_at(path: &Path, max: u32) -> Result<LoadedImage, LoadError> {
+pub(crate) fn load_svg_at(path: &Path, max: u32) -> Result<LoadedImage, LoadError> {
     let data = fs::read(path)?;
     let tree = usvg::Tree::from_data(&data, &usvg::Options::default())
         .map_err(|e| LoadError::UnsupportedFormat(format!("SVG: {e}")))?;
@@ -750,7 +752,7 @@ fn load_svg_at(path: &Path, max: u32) -> Result<LoadedImage, LoadError> {
     })
 }
 
-fn load_heif(path: &Path) -> Result<LoadedImage, LoadError> {
+pub(crate) fn load_heif(path: &Path) -> Result<LoadedImage, LoadError> {
     let name = path
         .to_str()
         .ok_or_else(|| LoadError::UnsupportedFormat("HEIF: non-UTF-8 path".into()))?;

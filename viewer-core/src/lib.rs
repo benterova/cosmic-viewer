@@ -2,8 +2,10 @@
 
 pub mod cache;
 pub mod clipboard;
+pub mod fit;
 pub mod loader;
 pub mod nav;
+pub mod pdf;
 
 // Re-exports
 pub use cache::{CachedImage, ImageCache};

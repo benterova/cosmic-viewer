@@ -4173,7 +4173,7 @@ fn text_color_rgba(c: Color) -> cosmic_text::Color {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_file_size(bytes: u64) -> String {
+pub(crate) fn format_file_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * KB;
     const GB: f64 = 1024.0 * MB;
@@ -4204,7 +4204,7 @@ fn format_number(num: u64) -> String {
     result
 }
 
-fn format_system_time(time: std::time::SystemTime) -> String {
+pub(crate) fn format_system_time(time: std::time::SystemTime) -> String {
     let date_time: chrono::DateTime<chrono::Local> = time.into();
     date_time.format("%a %d %b %Y %I:%M:%S %p %Z").to_string()
 }
@@ -4295,7 +4295,7 @@ fn set_wallpaper_portable(path: &std::path::Path) -> Result<(), String> {
     .map_err(|e| format!("Failed to set wallpaper: {e}"))
 }
 
-fn set_wallpaper_cosmic_on(path: &std::path::Path, output: Option<&str>) -> Result<(), String> {
+pub(crate) fn set_wallpaper_cosmic_on(path: &std::path::Path, output: Option<&str>) -> Result<(), String> {
     let config_dir = dirs::config_dir()
         .ok_or("Could not find config directory")?
         .join("cosmic/com.system76.CosmicBackground/v1");

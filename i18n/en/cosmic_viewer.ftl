@@ -1,5 +1,5 @@
 # Application
-app-name = COSMIC Viewer
+app-name = Viewer
 app-description = Image viewer for the COSMIC desktop
 
 ## About
@@ -122,3 +122,13 @@ startup = Startup
 show-navbar = Show navigation bar on launch
 
 type-here = Type here...
+
+# Tablet
+viewer = Viewer
+no-places = No folder with pictures or documents was found.
+empty-folder = There are no pictures or documents in this folder.
+error-open = This file cannot be shown.
+error-password = This document is protected by a password.
+details = Details
+trash-body = Move "{ $name }" to the trash?
+wallpaper-is-set = The wallpaper was changed.

@@ -206,7 +206,8 @@ pub fn is_supported_image(path: &Path) -> bool {
         .is_some_and(|ext| EXTENSIONS.contains(&ext.to_lowercase().as_str()))
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+#[must_use]
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut a_chars = a.chars().peekable();
     let mut b_chars = b.chars().peekable();
 

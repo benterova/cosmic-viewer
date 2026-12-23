@@ -1,4 +1,4 @@
-app-name = COSMIC Képmegjelenítő
+app-name = Képmegjelenítő
 app-description = Képmegjelenítő a COSMIC asztali környezethez
 menu-about = A COSMIC Képmegjelenítő névjegye…
 repository = Tároló

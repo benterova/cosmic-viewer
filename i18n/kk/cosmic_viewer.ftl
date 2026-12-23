@@ -1,4 +1,4 @@
-app-name = COSMIC Viewer
+app-name = Viewer
 app-description = COSMIC жұмыс үстеліне арналған суреттерді қарау құралы
 menu-about = COSMIC Viewer туралы...
 repository = Репозиторий

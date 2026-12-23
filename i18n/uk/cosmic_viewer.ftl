@@ -1,4 +1,4 @@
-app-name = COSMIC Переглядач
+app-name = Переглядач
 app-description = Переглядач зображень для стільниці COSMIC
 menu-about = Про COSMIC Переглядач...
 repository = Сховище

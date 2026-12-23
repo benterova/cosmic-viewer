@@ -6,6 +6,7 @@ pub mod key_binds;
 pub mod localize;
 pub mod menu;
 pub mod message;
+pub mod tablet;
 pub mod watcher;
 
 use app::CosmicViewer;
@@ -30,6 +31,12 @@ pub fn icon_cache_get(name: &'static str) -> icon::Handle {
 }
 
 fn main() -> cosmic::iced::Result {
+    let mut arguments = args().skip(1).peekable();
+    let edit = arguments.next_if(|x| x == "--edit").is_some();
+    if cosmic::config::tablet_mode() && !edit {
+        return tablet::run(arguments.next().map(PathBuf::from));
+    }
+
     ICON_CACHE.get_or_init(|| Mutex::new(IconCache::new()));
 
     let settings = Settings::default()
@@ -37,7 +44,7 @@ fn main() -> cosmic::iced::Result {
         .size_limits(Limits::NONE.min_width(360.0).min_height(300.0));
 
     // Get the image if opened from the file manager or cli
-    let mut optional_image = args().nth(1).map(PathBuf::from);
+    let mut optional_image = arguments.next().map(PathBuf::from);
 
     // Make /home/$USER/Pictures the default directory to open to.
     if optional_image.is_none() {

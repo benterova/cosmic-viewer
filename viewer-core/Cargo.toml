@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 libcosmic.workspace = true
 fast_image_resize.workspace = true
+hayro.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
 libheif-rs.workspace = true
@@ -26,6 +27,9 @@ viewer-config = { path = "../viewer-config" }
 
 thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-app-name = COSMIC Viewer
+app-name = Viewer
 app-description = Nîşanderê wêneyan ji bo sermaseya COSMIC
 menu-about = Di derbarê COSMIC Viewer de...
 repository = Embar

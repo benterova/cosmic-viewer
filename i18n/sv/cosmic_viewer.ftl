@@ -1,4 +1,4 @@
-app-name = COSMIC Visare
+app-name = Visare
 app-description = Bildvisare för skrivbordsmiljön COSMIC
 menu-about = Om COSMIC Visare...
 repository = Källkod

@@ -90,5 +90,5 @@ toolbar-zoom-out = Herauszoomen
 menu-zoom-in = Hineinzoomen
 toolbar-zoom-in = Hineinzoomen
 toolbar-annotate = Auszeichnung
-app-name = COSMIC Betrachter
+app-name = Betrachter
 menu-fit-to-view = An Ansicht anpassen
