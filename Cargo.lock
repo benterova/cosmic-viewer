@@ -6859,6 +6859,7 @@ version = "1.12.0"
 dependencies = [
  "image",
  "libcosmic",
+ "viewer-core",
  "viewer-tools",
 ]
 

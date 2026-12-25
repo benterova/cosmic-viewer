@@ -1206,18 +1206,22 @@ fn details<'a>(path: &Path, picture: Option<&Result<Picture, String>>) -> Elemen
     sheet(column.into(), 380.0)
 }
 
-/// Start the viewer with a file, a folder, or the library
-///
-/// # Errors
-///
-/// Returns an error if the window cannot be opened.
-pub fn run(path: Option<PathBuf>) -> cosmic::iced::Result {
+/// Keep the memory of the program close to what it uses. This has to be called before there are other threads.
+pub fn limit_memory() {
     // Without this glibc keeps the memory of pictures that are gone, for each thread that decoded one
     // SAFETY: there are no other threads yet
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
     }
+}
+
+/// Start the viewer with a file, a folder, or the library
+///
+/// # Errors
+///
+/// Returns an error if the window cannot be opened.
+pub fn run(path: Option<PathBuf>) -> cosmic::iced::Result {
     let settings = cosmic::app::Settings::default().size_limits(
         cosmic::iced::Limits::NONE
             .min_width(360.0)

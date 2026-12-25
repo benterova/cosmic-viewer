@@ -187,3 +187,21 @@ fn resize_cache_evicts_excess() {
     }
     assert!(remaining <= 2);
 }
+
+#[test]
+fn keep_only_forgets_the_others() {
+    let cache = ImageCache::new(2, 100);
+    let shown = PathBuf::from("/tmp/cache-keep/a.jpg");
+    let other = PathBuf::from("/tmp/cache-keep/b.jpg");
+    let late = PathBuf::from("/tmp/cache-keep/c.jpg");
+    cache.insert_full(shown.clone(), dummy_cached(10, 10));
+    cache.insert_full(other.clone(), dummy_cached(10, 10));
+    cache.set_pending(shown.clone());
+    cache.set_pending(late.clone());
+
+    cache.keep_only(&shown);
+    assert!(cache.get_full(&shown).is_some());
+    assert!(cache.get_full(&other).is_none());
+    assert!(cache.is_pending(&shown));
+    assert!(!cache.is_pending(&late));
+}

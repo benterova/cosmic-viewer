@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use cosmic::widget::image::Handle;
-use fast_image_resize::{PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as FirImage};
+use fast_image_resize::{
+    PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image as FirImage, ImageRef},
+};
 use image::{DynamicImage, RgbaImage};
 use libheif_rs::{ColorSpace as HeifColorSpace, HeifContext, LibHeif, RgbChroma};
 use resvg::{tiny_skia, usvg};
@@ -21,6 +24,9 @@ use zune_image::image::Image as ZuneImage;
 /// image is stretched by the GPU, so anything below the image size is soft at 100% zoom.
 /// 8192 covers photos up to ~33MP while bounding GPU memory (256MB for an 8192x8192 RGBA).
 const MAX_TEX: u32 = 8192;
+
+/// The same for a tablet, whose screen has 1920 pixels and little memory behind it
+const TABLET_MAX_TEX: u32 = 2048;
 
 /// Rasterisation size for SVGs, which would otherwise allocate a huge bitmap.
 const SVG_MAX_TEX: u32 = 2048;
@@ -59,16 +65,30 @@ impl Debug for LoadedImage {
     }
 }
 
-// Display texture, downscaled to MAX_TEX. The source image is left full-res.
-fn display_handle(image: &DynamicImage) -> Handle {
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if (width > MAX_TEX || height > MAX_TEX)
-        && let Ok((tw, th, pixels)) = fast_resize_rgba(rgba.as_raw(), width, height, MAX_TEX)
-    {
-        return Handle::from_rgba(tw, th, pixels);
+/// Display texture, downscaled to `MAX_TEX`. The source image is left full-res.
+#[must_use]
+pub fn display_handle(image: &DynamicImage) -> Handle {
+    let max = if cosmic::config::tablet_mode() {
+        TABLET_MAX_TEX
+    } else {
+        MAX_TEX
+    };
+    display_handle_at(image, max)
+}
+
+fn display_handle_at(image: &DynamicImage, max: u32) -> Handle {
+    let (width, height) = (image.width(), image.height());
+    if width > max || height > max {
+        // Only another format than RGBA needs a copy
+        let resized = image.as_rgba8().map_or_else(
+            || fast_resize_rgba(image.to_rgba8().as_raw(), width, height, max),
+            |x| fast_resize_rgba(x.as_raw(), width, height, max),
+        );
+        if let Ok((tw, th, pixels)) = resized {
+            return Handle::from_rgba(tw, th, pixels);
+        }
     }
-    Handle::from_rgba(width, height, rgba.into_raw())
+    Handle::from_rgba(width, height, image.to_rgba8().into_raw())
 }
 
 /// Decode the image at `path` on a background thread.
@@ -664,8 +684,8 @@ pub(crate) fn fast_resize_rgba(
     let dst_width = dst_width.max(1);
     let dst_height = dst_height.max(1);
 
-    // Create source image from pixel data
-    let src_image = FirImage::from_vec_u8(src_width, src_height, pixels.to_vec(), PixelType::U8x4)
+    // A photo is large, so the source is borrowed and not copied
+    let src_image = ImageRef::new(src_width, src_height, pixels, PixelType::U8x4)
         .map_err(|e| LoadError::UnsupportedFormat(e.to_string()))?;
 
     let mut dst_image = FirImage::new(dst_width, dst_height, PixelType::U8x4);
@@ -830,5 +850,22 @@ pub fn read_dpi(path: &Path) -> Option<u32> {
             Some(v[0].to_f64().round().clamp(0.0, f64::from(u32::MAX)) as u32)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_display_texture_has_a_limit() {
+        let size = |image: &DynamicImage, max| match display_handle_at(image, max) {
+            Handle::Rgba { width, height, .. } => (width, height),
+            _ => panic!("no pixels"),
+        };
+        let image = DynamicImage::new_rgba8(400, 300);
+        assert_eq!(size(&image, 200), (200, 150));
+        assert_eq!(size(&image, 400), (400, 300));
+        assert_eq!(size(&image.into_rgb8().into(), 200), (200, 150));
     }
 }

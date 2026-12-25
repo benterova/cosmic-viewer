@@ -33,8 +33,11 @@ pub fn icon_cache_get(name: &'static str) -> icon::Handle {
 fn main() -> cosmic::iced::Result {
     let mut arguments = args().skip(1).peekable();
     let edit = arguments.next_if(|x| x == "--edit").is_some();
-    if cosmic::config::tablet_mode() && !edit {
-        return tablet::run(arguments.next().map(PathBuf::from));
+    if cosmic::config::tablet_mode() {
+        tablet::limit_memory();
+        if !edit {
+            return tablet::run(arguments.next().map(PathBuf::from));
+        }
     }
 
     ICON_CACHE.get_or_init(|| Mutex::new(IconCache::new()));

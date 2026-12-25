@@ -82,6 +82,20 @@ impl ImageCache {
         }
     }
 
+    /// Keep the full image of `path` only, and forget which others are being decoded
+    pub fn keep_only(&self, path: &PathBuf) {
+        if let Ok(mut cache) = self.full_images.lock() {
+            let image = cache.pop(path);
+            cache.clear();
+            if let Some(image) = image {
+                cache.put(path.clone(), image);
+            }
+        }
+        if let Ok(mut set) = self.pending.lock() {
+            set.retain(|x| x == path);
+        }
+    }
+
     #[must_use]
     pub fn get_thumbnail(&self, path: &PathBuf) -> Option<Handle> {
         self.thumbnails.lock().ok()?.get(path).cloned()

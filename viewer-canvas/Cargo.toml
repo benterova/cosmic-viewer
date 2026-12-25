@@ -1,6 +1,7 @@
 # viewer-canvas - the image canvas widget: rendering, zoom/pan, coordinate
 # transforms, and tool-overlay composition. Owns the on-screen view of an
-# image and drives viewer-tools' previews; sits below the app shell.
+# image and drives viewer-tools' previews; takes the display texture from
+# viewer-core and sits below the app shell.
 [package]
 version.workspace = true
 name = "viewer-canvas"
@@ -14,6 +15,7 @@ license.workspace = true
 libcosmic.workspace = true
 image.workspace = true
 
+viewer-core = { path = "../viewer-core" }
 viewer-tools = { path = "../viewer-tools" }
 
 [lints]

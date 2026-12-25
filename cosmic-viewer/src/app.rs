@@ -357,6 +357,10 @@ impl CosmicViewer {
         } else {
             Task::none()
         };
+        let only_one = cosmic::config::tablet_mode();
+        if only_one {
+            self.cache.keep_only(&path);
+        }
         if self.cache.get_full(&path).is_some() || self.cache.is_pending(&path) {
             return window_title;
         }
@@ -366,6 +370,8 @@ impl CosmicViewer {
 
         future(async move {
             match load_image(path.clone()).await {
+                // Another image was selected in the meantime
+                Ok(_) if only_one && !cache.is_pending(&path) => Action::None,
                 Ok(loaded) => {
                     cache.insert_full(
                         loaded.path.clone(),
@@ -1431,7 +1437,12 @@ impl Application for CosmicViewer {
             app_themes,
             nav: NavState::new(),
             nav_bar_model: nav_bar::Model::default(),
-            cache: ImageCache::with_defaults(),
+            // A tablet has no memory for more than the image that is edited
+            cache: if cosmic::config::tablet_mode() {
+                ImageCache::new(2, 200)
+            } else {
+                ImageCache::with_defaults()
+            },
             nav_handles: Vec::new(),
             scroll_id,
             viewport: ViewportManager::default(),
@@ -2782,6 +2793,7 @@ impl Application for CosmicViewer {
                             let dist = idx.abs_diff(adj_idx);
                             if dist != 0
                                 && dist <= 1
+                                && !cosmic::config::tablet_mode()
                                 && self.cache.get_full(adj_path).is_none()
                                 && !self.cache.is_pending(adj_path)
                             {

@@ -16,30 +16,15 @@ use cosmic::{
         overlay,
         touch::{self, Finger},
     },
-    widget::{self, Operation, Widget, canvas::Cache, image::Handle},
+    widget::{self, Operation, Widget, canvas::Cache},
 };
 use image::DynamicImage;
 use std::cell::Cell;
+use viewer_core::loader::display_handle;
 use viewer_tools::{
     ToolOperation,
     crop::{CropSelection, DragHandle},
 };
-
-/// Keep in sync with `viewer_core::loader::MAX_TEX` (this crate sits below viewer-core).
-const MAX_TEX: u32 = 8192;
-
-// Display texture, downscaled to MAX_TEX. The source image is left full-res.
-fn display_handle(image: &DynamicImage) -> Handle {
-    let rgba = if image.width() > MAX_TEX || image.height() > MAX_TEX {
-        image
-            .resize(MAX_TEX, MAX_TEX, image::imageops::FilterType::Triangle)
-            .to_rgba8()
-    } else {
-        image.to_rgba8()
-    };
-    let (width, height) = rgba.dimensions();
-    Handle::from_rgba(width, height, rgba.into_raw())
-}
 
 /// Orchestrator that owns the canvas state, edit operations, and undo/redo history.
 pub struct ViewportManager {
@@ -1091,6 +1076,7 @@ impl<'a> From<Viewport<'a>> for Element<'a, CanvasMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::widget::image::Handle;
     use viewer_tools::crop::CropRatio;
 
     const BOUNDS: Rectangle = Rectangle {
