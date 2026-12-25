@@ -392,6 +392,33 @@ impl Viewer {
         )
     }
 
+    /// Load what is on the screen if it is not there, and then what is beside it
+    fn load_shown(&mut self) -> Task<Message> {
+        match &self.shown {
+            Some(shown) if shown.kind == Kind::Picture => self.load_picture(shown.path.clone()),
+            _ => self.load_neighbors(),
+        }
+    }
+
+    /// Mark what is on the screen and beside it as used, so that something new pushes out something else
+    fn keep_shown(&mut self) {
+        let Some(shown) = &self.shown else { return };
+        if shown.kind == Kind::Document {
+            let page = shown.page;
+            for page in [page.checked_sub(1), page.checked_add(1), Some(page)] {
+                if let Some(page) = page {
+                    self.pages.promote(&(shown.path.clone(), page));
+                }
+            }
+        } else {
+            let beside = [-1, 1].map(|x| self.neighbor(&shown.path, x).cloned());
+            let current = shown.path.clone();
+            for path in beside.into_iter().flatten().chain([current]) {
+                self.pictures.promote(&path);
+            }
+        }
+    }
+
     fn neighbor(&self, path: &Path, step: isize) -> Option<&PathBuf> {
         let i = self.files.iter().position(|x| x == path)?;
         self.files.get(i.checked_add_signed(step)?)
@@ -990,8 +1017,9 @@ impl Application for Viewer {
                 self.requested.remove(&(path.clone(), 0));
                 // It may be too late
                 if self.shown.is_some() {
+                    self.keep_shown();
                     self.pictures.put(path, picture);
-                    return self.load_neighbors();
+                    return self.load_shown();
                 }
             }
             Message::OpenedDocument(path, document) => {
@@ -1009,7 +1037,9 @@ impl Application for Viewer {
                     && let Some(handle) = handle
                     && shown.page.abs_diff(page) <= 2
                 {
+                    self.keep_shown();
                     self.pages.put((path, page), handle);
+                    return self.load_neighbors();
                 }
             }
             Message::Detail(path, page, pixels, handle) => {
@@ -1208,6 +1238,93 @@ mod tests {
         assert_eq!(visible_rows(19_500.0, 700.0, 80.0, 200.0, 100), (96, 100));
         assert_eq!(visible_rows(0.0, 700.0, 5000.0, 200.0, 100), (0, 0));
         assert_eq!(visible_rows(0.0, 700.0, 0.0, 200.0, 0), (0, 0));
+    }
+
+    fn viewer(files: usize) -> Viewer {
+        let (mut app, _) = Viewer::init(Core::default(), None);
+        app.files = (0..files).map(file).collect();
+        app
+    }
+
+    fn file(i: usize) -> PathBuf {
+        PathBuf::from(format!("/none/{i}.png"))
+    }
+
+    fn picture() -> Picture {
+        Picture {
+            handle: Handle::from_rgba(1, 1, vec![0; 4]),
+            width: 4000,
+            height: 3000,
+            decoded: 1600,
+            frames: None,
+            modified: None,
+        }
+    }
+
+    /// Answer everything that was asked for, in some order
+    fn decode_all(app: &mut Viewer) {
+        while let Some((path, _)) = app.requested.iter().next().cloned() {
+            let _ = app.update(Message::Decoded(path, Ok(picture())));
+        }
+    }
+
+    #[test]
+    fn the_shown_picture_stays() {
+        let mut app = viewer(12);
+        let _ = app.update(Message::Open(file(5)));
+        decode_all(&mut app);
+        for step in [1, 1, -1, -1, -1, 1, 1, 1, 1, -1, -1] {
+            let _ = app.step(step);
+            decode_all(&mut app);
+            let path = app.shown.as_ref().unwrap().path.clone();
+            for beside in [-1, 0, 1] {
+                let path = app.neighbor(&path, beside).unwrap();
+                assert!(app.pictures.contains(path), "{}", path.display());
+            }
+        }
+    }
+
+    /// A document with empty pages
+    fn document(pages: usize) -> Document {
+        let kids: String = (0..pages).map(|i| format!("{} 0 R ", i + 3)).collect();
+        let mut objects = vec![
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            format!("<</Type/Pages/Kids[{kids}]/Count {pages}>>"),
+        ];
+        objects.extend((0..pages).map(|_| {
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/Resources<<>>>>".to_string()
+        }));
+        let mut data = String::from("%PDF-1.4\n");
+        let mut table = String::from("0000000000 65535 f \n");
+        for (i, object) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", data.len());
+            data += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let (start, size) = (data.len(), objects.len() + 1);
+        data += &format!("xref\n0 {size}\n{table}trailer<</Size {size}/Root 1 0 R>>\n");
+        data += &format!("startxref\n{start}\n%%EOF");
+        let path = std::env::temp_dir().join(format!("viewer-pages-{}.pdf", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let document = runtime.block_on(pdf::open(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        document
+    }
+
+    #[test]
+    fn the_shown_page_stays() {
+        let mut app = viewer(0);
+        let path = PathBuf::from("/none/a.pdf");
+        let _ = app.update(Message::Open(path.clone()));
+        let _ = app.update(Message::OpenedDocument(path.clone(), Ok(document(8))));
+        for page in [0, 1, 2, 3, 2, 1, 2, 3, 4, 5, 4, 3, 7, 0] {
+            let _ = app.update(Message::Page(page));
+            while let Some((path, page)) = app.requested.iter().next().cloned() {
+                let handle = Some(Handle::from_rgba(1, 1, vec![0; 4]));
+                let _ = app.update(Message::PageDrawn(path, page, handle));
+            }
+            assert!(app.pages.contains(&(path.clone(), page)), "{page}");
+        }
     }
 
     #[test]
