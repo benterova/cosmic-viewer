@@ -20,6 +20,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// The pixels of the tablet's screen
+const SCREEN: (f32, f32) = (1920.0, 1200.0);
+
 /// The frames of an animation may take this much memory. A longer one shows only its first frame.
 const MAX_ANIMATION: usize = 96 * 1024 * 1024;
 
@@ -123,43 +126,67 @@ pub fn photo_details(path: &Path) -> Vec<String> {
     .collect()
 }
 
+/// The longest side of a picture that fills the screen, whichever way the tablet is turned. So a turn needs no new
+/// decoding, and a photo of 8 or 12 megapixels can be decoded at half its size.
+fn screen_side(width: u32, height: u32) -> u32 {
+    let (long, short) = (width.max(height) as f32, width.min(height).max(1) as f32);
+    (SCREEN.1 * long / short).ceil().min(SCREEN.0) as u32
+}
+
 /// Decode a picture so that its longest side is at most `side`
 ///
 /// # Errors
 ///
 /// Returns [`LoadError`] if the file cannot be read or decoded.
 pub fn decode(path: &Path, side: u32) -> Result<Picture, LoadError> {
+    decode_to(path, |_, _| side)
+}
+
+/// Decode a picture for the whole screen
+///
+/// # Errors
+///
+/// Returns [`LoadError`] if the file cannot be read or decoded.
+pub fn preview(path: &Path) -> Result<Picture, LoadError> {
+    decode_to(path, screen_side)
+}
+
+/// `side` tells the longest side for the size of the file's picture
+fn decode_to(path: &Path, side: impl Fn(u32, u32) -> u32) -> Result<Picture, LoadError> {
     let modified = path.metadata().and_then(|x| x.modified()).ok();
     let extension = extension(path);
     if matches!(extension.as_str(), "gif" | "webp")
-        && let Some(mut picture) = animation(path, &extension, side)?
+        && let Some(mut picture) = animation(path, &extension, &side)?
     {
         picture.modified = modified;
         return Ok(picture);
     }
     let ((width, height), (w, h, pixels)) = match extension.as_str() {
         "svg" => {
-            let x = load_svg_at(path, side)?;
+            // Its size is not known yet, so it gets the most
+            let x = load_svg_at(path, side(u32::MAX, 1))?;
             let pixels = x.image.to_rgba8().into_raw();
             // Vectors are sharp at each size, so there is always more to see
             ((x.width * 4, x.height * 4), (x.width, x.height, pixels))
         }
         "heif" | "heic" | "avif" => {
             let x = load_heif(path)?;
-            shrink(x.image.into_rgba8(), side)?
+            shrink(x.image.into_rgba8(), &side)?
         }
-        "jpg" | "jpeg" => match (
-            image::image_dimensions(path),
-            decode_jpeg_scaled(path, side),
-        ) {
-            (Ok(size), Ok(pixels)) => (size, pixels),
-            _ => shrink(open(path)?.into_rgba8(), side)?,
-        },
+        "jpg" | "jpeg" => {
+            let scaled = image::image_dimensions(path)
+                .ok()
+                .and_then(|(w, h)| Some(((w, h), decode_jpeg_scaled(path, side(w, h)).ok()?)));
+            match scaled {
+                Some(x) => x,
+                None => shrink(open(path)?.into_rgba8(), &side)?,
+            }
+        }
         "jxl" | "qoi" | "ff" | "farbfeld" | "hdr" | "pbm" | "pgm" | "ppm" | "pnm" => {
             let x = crate::loader::load_with_zune(path)?;
-            shrink(x.image.into_rgba8(), side)?
+            shrink(x.image.into_rgba8(), &side)?
         }
-        _ => shrink(open(path)?.into_rgba8(), side)?,
+        _ => shrink(open(path)?.into_rgba8(), &side)?,
     };
     // libheif turns the picture itself
     let orientation = if matches!(extension.as_str(), "heif" | "heic" | "avif" | "svg") {
@@ -190,8 +217,12 @@ fn open(path: &Path) -> Result<DynamicImage, LoadError> {
 
 type Pixels = (u32, u32, Vec<u8>);
 
-fn shrink(image: RgbaImage, side: u32) -> Result<((u32, u32), Pixels), LoadError> {
+fn shrink(
+    image: RgbaImage,
+    side: &impl Fn(u32, u32) -> u32,
+) -> Result<((u32, u32), Pixels), LoadError> {
     let (width, height) = image.dimensions();
+    let side = side(width, height);
     let pixels = image.into_raw();
     let pixels = if width.max(height) > side {
         fast_resize_rgba(&pixels, width, height, side)?
@@ -218,7 +249,11 @@ fn turn(
 }
 
 /// The frames of a GIF or WebP, or `None` if it does not move
-fn animation(path: &Path, extension: &str, side: u32) -> Result<Option<Picture>, LoadError> {
+fn animation(
+    path: &Path,
+    extension: &str,
+    side: &impl Fn(u32, u32) -> u32,
+) -> Result<Option<Picture>, LoadError> {
     let reader = BufReader::new(File::open(path)?);
     let (size, frames) = if extension == "gif" {
         let Ok(decoder) = GifDecoder::new(reader) else {
@@ -260,7 +295,7 @@ fn animation(path: &Path, extension: &str, side: u32) -> Result<Option<Picture>,
         handle,
         width: size.0,
         height: size.1,
-        decoded: size.0.max(size.1).min(side),
+        decoded: size.0.max(size.1).min(side(size.0, size.1)),
         frames: (list.len() > 1).then(|| Arc::new(list)),
         modified: None,
     }))
@@ -315,6 +350,25 @@ mod tests {
         assert_eq!(decode(&folder.join("d.bmp"), 600).unwrap().width, 3000);
         std::fs::write(folder.join("e.png"), "nothing").unwrap();
         assert!(decode(&folder.join("e.png"), 600).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_preview_fills_the_screen_both_ways() {
+        // Half of a photo with 8 or 12 megapixels is enough
+        assert_eq!(screen_side(4032, 3024), 1600);
+        assert_eq!(screen_side(2448, 3264), 1600);
+        assert_eq!(screen_side(1000, 1000), 1200);
+        assert_eq!(screen_side(3264, 1836), 1920);
+        assert_eq!(screen_side(20_000, 100), 1920);
+        assert_eq!(screen_side(u32::MAX, 1), 1920);
+
+        let folder = folder("preview");
+        let path = folder.join("a.jpg");
+        image::RgbImage::new(4032, 3024).save(&path).unwrap();
+        let picture = preview(&path).unwrap();
+        assert_eq!((picture.width, picture.height), (4032, 3024));
+        assert_eq!(picture.decoded, 1600);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

@@ -47,7 +47,7 @@ const TILE: f32 = 190.0;
 const THUMBNAIL: u32 = 320;
 /// 200 small pictures are about 60 MB
 const MAX_THUMBNAILS: usize = 200;
-/// Enough for the longest side of the screen at zoom 1
+/// Pixels of the longest side of a page at zoom 1. Pictures know better what the screen needs.
 const PREVIEW: u32 = 2048;
 /// 4096 by 3072 pixels are 48 MB
 const MAX_DETAIL: u32 = 4096;
@@ -230,7 +230,7 @@ fn app(message: Message) -> cosmic::Action<Message> {
 fn decode(path: PathBuf) -> Task<Message> {
     Task::future(async move {
         let file = path.clone();
-        let picture = fit::run(move || fit::decode(&file, PREVIEW)).await;
+        let picture = fit::run(move || fit::preview(&file)).await;
         app(Message::Decoded(path, picture.map_err(|x| text_of(&x))))
     })
 }
@@ -499,15 +499,18 @@ impl Viewer {
         let Some(shown) = &mut self.shown else {
             return Task::none();
         };
-        let available = if shown.kind == Kind::Document {
-            MAX_DETAIL
+        let (decoded, available) = if shown.kind == Kind::Document {
+            (PREVIEW, MAX_DETAIL)
         } else {
             match self.pictures.peek(&shown.path) {
-                Some(Ok(x)) if x.frames.is_none() => x.width.max(x.height).min(MAX_DETAIL),
+                Some(Ok(x)) if x.frames.is_none() => {
+                    (x.decoded, x.width.max(x.height).min(MAX_DETAIL))
+                }
                 _ => return Task::none(),
             }
         };
-        if pixels <= PREVIEW || available <= PREVIEW {
+        // Nobody sees a few pixels more, and the size on the screen is rounded up
+        if pixels <= decoded + decoded / 20 || available <= decoded {
             shown.detail = None;
             shown.wanted = 0;
             return Task::none();
@@ -1286,6 +1289,22 @@ mod tests {
                 assert!(app.pictures.contains(path), "{}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn only_zoom_needs_more_pixels() {
+        let mut app = viewer(1);
+        let _ = app.update(Message::Open(file(0)));
+        decode_all(&mut app);
+        let mut wanted = |pixels| {
+            let _ = app.sharpen(pixels);
+            app.shown.as_ref().unwrap().wanted
+        };
+        assert_eq!(wanted(1200), 0);
+        assert_eq!(wanted(1601), 0);
+        assert_eq!(wanted(2400), 3072);
+        assert_eq!(wanted(9000), 4000);
+        assert_eq!(wanted(1601), 0);
     }
 
     /// A document with empty pages
