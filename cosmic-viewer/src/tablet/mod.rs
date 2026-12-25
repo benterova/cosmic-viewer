@@ -93,7 +93,8 @@ pub enum Message {
     Scrolled(f32),
     /// A picture was not decoded, because it was not on the screen any more
     Skipped(PathBuf),
-    Thumbnail(PathBuf, Option<Handle>),
+    /// The last one tells if it is sharp
+    Thumbnail(PathBuf, Option<Handle>, bool),
     Uploaded(Option<Allocation>),
     Wallpaper,
 }
@@ -122,6 +123,8 @@ pub struct Viewer {
     scroll: f32,
     thumbnails: LruCache<PathBuf, Option<Handle>>,
     loading: HashSet<PathBuf>,
+    /// Photos that show the tiny picture of their camera until there is time for a better one
+    rough: HashSet<PathBuf>,
     /// The files that a swipe goes through
     files: Vec<PathBuf>,
     pictures: LruCache<PathBuf, Result<Picture, String>>,
@@ -321,21 +324,27 @@ impl Viewer {
         for entry in &visible {
             self.thumbnails.promote(&entry.path);
         }
-        let missing: Vec<Entry> = visible
-            .into_iter()
-            .filter(|x| !self.thumbnails.contains(&x.path) && !self.loading.contains(&x.path))
+        // First something for each tile, then the sharp ones
+        let missing = |x: &&Entry| !self.thumbnails.contains(&x.path);
+        let rough = |x: &&Entry| !missing(x) && self.rough.contains(&x.path);
+        let next: Vec<(Entry, bool)> = (visible.iter().filter(missing).map(|x| (x, false)))
+            .chain(visible.iter().filter(rough).map(|x| (x, true)))
+            .filter(|(x, _)| !self.loading.contains(&x.path))
             .take(LOADERS.saturating_sub(self.loading.len()))
+            .map(|(x, again)| (x.clone(), again))
             .collect();
-        Task::batch(missing.into_iter().map(|entry| {
+        Task::batch(next.into_iter().map(|(entry, again)| {
             self.loading.insert(entry.path.clone());
             let Entry { kind, path, .. } = entry;
             Task::future(async move {
                 let file = path.clone();
-                let handle = fit::run(move || match kind {
-                    Kind::Document => pdf::thumbnail(&file, THUMBNAIL),
+                let result = fit::run(move || match kind {
+                    Kind::Document => pdf::thumbnail(&file, THUMBNAIL).map(|x| (x, true)),
+                    _ if again => fit::decode(&file, THUMBNAIL).map(|x| (x.handle, true)),
                     _ => fit::thumbnail(&file, THUMBNAIL),
                 });
-                app(Message::Thumbnail(path, handle.await.ok()))
+                let (handle, sharp) = result.await.map_or((None, true), |x| (Some(x.0), x.1));
+                app(Message::Thumbnail(path, handle, sharp))
             })
         }))
     }
@@ -1062,6 +1071,7 @@ impl Application for Viewer {
             scroll: 0.0,
             thumbnails: LruCache::new(NonZeroUsize::new(MAX_THUMBNAILS).unwrap_or(few)),
             loading: HashSet::new(),
+            rough: HashSet::new(),
             files: Vec::new(),
             pictures: LruCache::new(few),
             uploads: Vec::new(),
@@ -1124,8 +1134,17 @@ impl Application for Viewer {
                 self.size = size;
                 return self.load_thumbnails();
             }
-            Message::Thumbnail(path, handle) => {
+            Message::Thumbnail(path, handle, sharp) => {
                 self.loading.remove(&path);
+                if sharp {
+                    let was_rough = self.rough.remove(&path);
+                    if handle.is_none() && was_rough {
+                        // The tiny picture is better than none
+                        return self.load_thumbnails();
+                    }
+                } else {
+                    self.rough.insert(path.clone());
+                }
                 self.thumbnails.put(path, handle);
                 return self.load_thumbnails();
             }
@@ -1473,7 +1492,7 @@ mod tests {
         let _ = app.update(Message::Listed(folder, entries));
         let load = |app: &mut Viewer| {
             while let Some(path) = app.loading.iter().next().cloned() {
-                let _ = app.update(Message::Thumbnail(path, None));
+                let _ = app.update(Message::Thumbnail(path, None, true));
             }
         };
         load(&mut app);
@@ -1485,6 +1504,32 @@ mod tests {
         assert_eq!(app.thumbnails.len(), MAX_THUMBNAILS);
         assert!(app.thumbnails.contains(&file(0)));
         assert!(!app.thumbnails.contains(&file(499)));
+    }
+
+    #[test]
+    fn rough_thumbnails_come_first() {
+        let mut app = viewer(0);
+        let folder = PathBuf::from("/none");
+        app.folder = Some(folder.clone());
+        let entries = (0..4)
+            .map(|i| Entry {
+                kind: Kind::Picture,
+                name: String::new(),
+                path: file(i),
+            })
+            .collect();
+        let _ = app.update(Message::Listed(folder, entries));
+        let handle = || Some(Handle::from_rgba(1, 1, vec![0; 4]));
+        for i in 0..4 {
+            assert!(app.loading.contains(&file(i)) && app.rough.len() == i);
+            let _ = app.update(Message::Thumbnail(file(i), handle(), false));
+        }
+        assert!(!app.loading.is_empty());
+        while let Some(path) = app.loading.iter().next().cloned() {
+            let _ = app.update(Message::Thumbnail(path, None, true));
+        }
+        assert!(app.rough.is_empty());
+        assert!((0..4).all(|i| matches!(app.thumbnails.peek(&file(i)), Some(Some(_)))));
     }
 
     #[test]

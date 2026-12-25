@@ -301,21 +301,22 @@ fn animation(
     }))
 }
 
-/// A small version of a picture for a grid
+/// A small version of a picture for a grid, and whether it is as sharp as `side` asks for. If not, [`decode`] gives a
+/// better one.
 ///
 /// # Errors
 ///
 /// Returns [`LoadError`] if the file cannot be read or decoded.
-pub fn thumbnail(path: &Path, side: u32) -> Result<Handle, LoadError> {
+pub fn thumbnail(path: &Path, side: u32) -> Result<(Handle, bool), LoadError> {
     // The camera puts a small one into the file, which is read much faster
     if matches!(extension(path).as_str(), "jpg" | "jpeg")
         && let Ok((w, h, pixels)) = extract_exif_thumbnail(path, side)
         && w.max(h) >= side / 2
     {
         let (w, h, pixels) = turn(w, h, pixels, orientation(path))?;
-        return Ok(Handle::from_rgba(w, h, pixels));
+        return Ok((Handle::from_rgba(w, h, pixels), w.max(h) >= side));
     }
-    decode(path, side).map(|x| x.handle)
+    decode(path, side).map(|x| (x.handle, true))
 }
 
 #[cfg(test)]
