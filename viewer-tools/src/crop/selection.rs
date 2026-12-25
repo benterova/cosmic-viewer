@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::any::Any;
+use std::{any::Any, cell::Cell};
 
 use super::{handle::DragHandle, ratio::CropRatio};
 use crate::{ToolOperation, crop::CropOperation};
@@ -15,6 +15,8 @@ use image::DynamicImage;
 
 const MIN_SIZE: f32 = 10.0;
 const HANDLE_SIZE: f32 = 16.0;
+/// How far from a handle a finger still takes it, in logical pixels
+const TOUCH_REACH: f32 = 24.0;
 const HANDLE_BAR_RATIO: f32 = 2.0;
 const HANDLE_THICKNESS_RATIO: f32 = 0.25;
 const BORDER_WIDTH: f32 = 1.5;
@@ -39,6 +41,8 @@ pub struct CropSelection {
     pub pan: Vector,
     last_image_size: Size,
     zoom: f32,
+    /// How far from a handle a press still takes it, in image pixels
+    reach: Cell<f32>,
 }
 
 impl Default for CropSelection {
@@ -60,11 +64,19 @@ impl CropSelection {
             pan: Vector::ZERO,
             last_image_size: Size::ZERO,
             zoom: 1.,
+            reach: Cell::new(HANDLE_SIZE),
         }
     }
 
     pub fn region(&self) -> Rectangle {
         self.region
+    }
+
+    /// Set what the next press is made with. `finger` has the logical pixels of one image
+    /// pixel if it is a finger, which needs more room than a mouse.
+    pub fn set_pointer(&self, finger: Option<f32>) {
+        self.reach
+            .set(finger.map_or(HANDLE_SIZE, |scale| TOUCH_REACH / scale));
     }
 
     /// Activate for a ratio. A fixed ratio shows a centered frame; Custom starts
@@ -330,7 +342,11 @@ impl CropSelection {
         }
 
         let region = self.region;
-        let handle_size = HANDLE_SIZE.min(region.width / 3.0).min(region.height / 3.0);
+        let handle_size = self
+            .reach
+            .get()
+            .min(region.width / 3.0)
+            .min(region.height / 3.0);
 
         // Corners
         if Self::near(point, Point::new(region.x, region.y), handle_size) {
@@ -657,5 +673,38 @@ impl ToolOperation for CropSelection {
         };
         self.zoom = new_zoom;
         self.region = new_region;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finger_reaches_further_than_a_mouse() {
+        let mut crop = CropSelection::new();
+        // The photo has four pixels for each one of the screen
+        let size = Size::new(4000.0, 3000.0);
+        crop.start_new(Point::new(1000.0, 1000.0));
+        crop.update_drag(Point::new(3000.0, 2500.0), size);
+        crop.end_drag();
+        let beside = Point::new(3080.0, 2580.0);
+        assert_eq!(crop.hit_test(beside), DragHandle::None);
+        crop.set_pointer(Some(0.25));
+        assert_eq!(crop.hit_test(beside), DragHandle::BottomRight);
+        assert_eq!(crop.hit_test(Point::new(3100.0, 2600.0)), DragHandle::None);
+        crop.set_pointer(None);
+        assert_eq!(crop.hit_test(beside), DragHandle::None);
+    }
+
+    #[test]
+    fn a_small_frame_keeps_its_interior() {
+        let mut crop = CropSelection::new();
+        crop.start_new(Point::new(100.0, 100.0));
+        crop.update_drag(Point::new(190.0, 190.0), Size::new(4000.0, 3000.0));
+        crop.end_drag();
+        crop.set_pointer(Some(0.25));
+        assert_eq!(crop.hit_test(Point::new(145.0, 145.0)), DragHandle::None);
+        assert_eq!(crop.hit_test(Point::new(110.0, 110.0)), DragHandle::TopLeft);
     }
 }

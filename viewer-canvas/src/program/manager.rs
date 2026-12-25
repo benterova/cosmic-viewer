@@ -14,6 +14,7 @@ use cosmic::{
         advanced::renderer as iced_renderer,
         mouse::{self, Button, Cursor, Event as MouseEvent},
         overlay,
+        touch::{self, Finger},
     },
     widget::{self, Operation, Widget, canvas::Cache, image::Handle},
 };
@@ -59,6 +60,8 @@ pub struct ViewportManager {
     active_preview: Option<Box<dyn ToolOperation>>,
     last_bounds: Cell<Rectangle>,
     crop_pan: Cell<Option<(Point, Vector)>>,
+    /// The finger that uses the active tool
+    finger: Cell<Option<Finger>>,
 }
 
 impl Default for ViewportManager {
@@ -84,6 +87,7 @@ impl ViewportManager {
             active_preview: None,
             last_bounds: Cell::new(Rectangle::new(Point::new(0.0, 0.0), Size::ZERO)),
             crop_pan: Cell::new(None),
+            finger: Cell::new(None),
             select_target: None,
             move_mode: false,
         }
@@ -116,6 +120,8 @@ impl ViewportManager {
         self.pan = Vector::ZERO;
         self.active_preview = None;
         self.active_tool = None;
+        self.crop_pan.set(None);
+        self.finger.set(None);
         self.cache.clear();
         self.dirty.set(true);
     }
@@ -476,7 +482,10 @@ impl ViewportManager {
 
     /// Build the element for use in `view()`
     pub fn element(&self) -> Element<'_, CanvasMessage> {
-        Element::new(Viewport { manager: self })
+        Element::new(Viewport {
+            manager: self,
+            finger_started: false,
+        })
     }
 }
 
@@ -484,6 +493,8 @@ impl ViewportManager {
 /// Builds the canvas internally and wraps it with GPU clipping.
 struct Viewport<'a> {
     manager: &'a ViewportManager,
+    /// A finger began to use the tool, and the application does not know it yet
+    finger_started: bool,
 }
 
 impl Viewport<'_> {
@@ -555,6 +566,86 @@ impl Viewport<'_> {
             .into()
     }
 
+    /// The first finger uses the active tool like the left mouse button.
+    fn handle_finger(
+        &mut self,
+        event: &touch::Event,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, CanvasMessage>,
+    ) {
+        let mgr = self.manager;
+        let is_crop = mgr.active_tool == Some(ToolKind::Crop);
+        let (mouse_event, position) = match *event {
+            touch::Event::FingerPressed { id, position } => {
+                if !bounds.contains(position) || shell.is_event_captured() {
+                    return;
+                }
+                // Another finger must not disturb the first one
+                if mgr.finger.get().is_some_and(|x| x != id) {
+                    shell.capture_event();
+                    return;
+                }
+                mgr.finger.set(Some(id));
+                (MouseEvent::ButtonPressed(Button::Left), position)
+            }
+            touch::Event::FingerMoved { id, position } if mgr.finger.get() == Some(id) => {
+                // A stroke that leaves the canvas goes along its edge
+                let position = if is_crop {
+                    position
+                } else {
+                    Point::new(
+                        position.x.min(bounds.x + bounds.width - 1.0).max(bounds.x),
+                        position.y.min(bounds.y + bounds.height - 1.0).max(bounds.y),
+                    )
+                };
+                (MouseEvent::CursorMoved { position }, position)
+            }
+            touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }
+                if mgr.finger.get() == Some(id) =>
+            {
+                mgr.finger.set(None);
+                mgr.crop_pan.set(None);
+                if mgr.tool_dragging || self.finger_started {
+                    shell.publish(CanvasMessage::ToolEnd);
+                }
+                self.finger_started = false;
+                shell.capture_event();
+                return;
+            }
+            _ => return,
+        };
+        let is_press = matches!(mouse_event, MouseEvent::ButtonPressed(_));
+        let event = Event::Mouse(mouse_event);
+        let cursor = Cursor::Available(position);
+        let is_used = if is_crop {
+            self.handle_crop_event(&event, bounds, cursor, true, shell)
+        } else {
+            self.handle_tool_event(&event, bounds, cursor, shell)
+        };
+        if is_press {
+            self.finger_started = is_used && mgr.crop_pan.get().is_none();
+            if !is_used {
+                // Beside the image: only close the menu
+                shell.publish(CanvasMessage::ContextMenu(None));
+            }
+        }
+        shell.capture_event();
+    }
+
+    /// Logical pixels of one image pixel below the crop frame, which does not zoom
+    // reason: image dimensions are pixel counts used for rendering geometry; f32 precision is ample.
+    #[allow(clippy::cast_precision_loss)]
+    fn crop_scale(&self, bounds: Rectangle) -> f32 {
+        self.manager.image.as_ref().map_or(1.0, |image| {
+            super::fit_scale_uncapped(
+                bounds.width,
+                bounds.height,
+                image.width as f32,
+                image.height as f32,
+            )
+        })
+    }
+
     /// Crop interaction: pan on interior clicks, fit-to-view coords for handles.
     /// Returns true when the event was captured and base-canvas handling should be skipped.
     fn handle_crop_event(
@@ -562,6 +653,7 @@ impl Viewport<'_> {
         event: &Event,
         bounds: Rectangle,
         cursor: Cursor,
+        is_finger: bool,
         shell: &mut Shell<'_, CanvasMessage>,
     ) -> bool {
         let mgr = self.manager;
@@ -625,6 +717,9 @@ impl Viewport<'_> {
                     .active_preview
                     .as_deref()
                     .and_then(|preview| preview.as_any().downcast_ref::<CropSelection>());
+                if let Some(crop) = crop {
+                    crop.set_pointer(is_finger.then(|| self.crop_scale(bounds)));
+                }
 
                 // Grab a handle first, hit-tested in unclamped fit space so a handle laid
                 // flush against the image edge stays grabbable when the press lands just
@@ -865,8 +960,21 @@ impl Widget<CanvasMessage, Theme, Renderer> for Viewport<'_> {
 
         let is_crop = self.manager.active_tool == Some(ToolKind::Crop);
 
+        // A finger stays with the tool until it is lifted, even if the tool is gone by then
+        if self.manager.active_tool.is_some() || self.manager.finger.get().is_some() {
+            if let Event::Touch(event) = event {
+                self.handle_finger(event, bounds, shell);
+                return;
+            }
+            // The toolkit makes a right click of a finger that rests. It must not be captured:
+            // that would take the finger away from the tool.
+            if matches!(event, Event::Mouse(_)) && self.manager.finger.get().is_some() {
+                return;
+            }
+        }
+
         if is_crop {
-            if self.handle_crop_event(event, bounds, cursor, shell) {
+            if self.handle_crop_event(event, bounds, cursor, false, shell) {
                 return;
             }
         } else if self.manager.active_tool.is_some()
@@ -977,5 +1085,130 @@ impl Widget<CanvasMessage, Theme, Renderer> for Viewport<'_> {
 impl<'a> From<Viewport<'a>> for Element<'a, CanvasMessage> {
     fn from(widget: Viewport<'a>) -> Self {
         Element::new(widget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viewer_tools::crop::CropRatio;
+
+    const BOUNDS: Rectangle = Rectangle {
+        x: 100.0,
+        y: 50.0,
+        width: 1000.0,
+        height: 750.0,
+    };
+
+    /// A photo with four pixels for each one of the screen
+    fn manager(tool: ToolKind) -> ViewportManager {
+        let mut manager = ViewportManager::new();
+        let image = CanvasImage {
+            handle: Handle::from_rgba(1, 1, vec![0; 4]),
+            width: 4000,
+            height: 3000,
+        };
+        manager.set_image(Some(image), None);
+        manager.set_active_tool(Some(tool));
+        if tool == ToolKind::Crop {
+            let mut crop = CropSelection::new();
+            crop.activate(CropRatio::Fixed(1, 1), Size::new(4000.0, 3000.0));
+            manager.set_preview(Some(Box::new(crop)));
+        }
+        manager
+    }
+
+    fn send(
+        manager: &ViewportManager,
+        started: bool,
+        events: &[touch::Event],
+    ) -> (Vec<CanvasMessage>, bool) {
+        let mut messages = Vec::new();
+        let mut viewport = Viewport {
+            manager,
+            finger_started: started,
+        };
+        for event in events {
+            viewport.handle_finger(event, BOUNDS, &mut Shell::new(&mut messages));
+        }
+        (messages, viewport.finger_started)
+    }
+
+    const fn pressed(id: u64, x: f32, y: f32) -> touch::Event {
+        touch::Event::FingerPressed {
+            id: Finger(id),
+            position: Point::new(x, y),
+        }
+    }
+
+    const fn moved(id: u64, x: f32, y: f32) -> touch::Event {
+        touch::Event::FingerMoved {
+            id: Finger(id),
+            position: Point::new(x, y),
+        }
+    }
+
+    const fn lifted(id: u64) -> touch::Event {
+        touch::Event::FingerLifted {
+            id: Finger(id),
+            position: Point::ORIGIN,
+        }
+    }
+
+    #[test]
+    fn a_finger_draws_a_stroke() {
+        let mut manager = manager(ToolKind::Annotate);
+        let (messages, _) = send(&manager, false, &[pressed(1, 350.0, 300.0)]);
+        let [CanvasMessage::ToolStart(at)] = messages[..] else {
+            panic!("{messages:?}");
+        };
+        assert_eq!((at.x, at.y), (1000.0, 1000.0));
+
+        // What the application does then
+        manager.tool_dragging = true;
+        let events = [
+            pressed(2, 600.0, 300.0),
+            moved(2, 700.0, 300.0),
+            moved(1, 5000.0, 300.0),
+        ];
+        let (messages, _) = send(&manager, false, &events);
+        let [CanvasMessage::ToolDrag(at)] = messages[..] else {
+            panic!("{messages:?}");
+        };
+        assert_eq!((at.x, at.y), (3996.0, 1000.0));
+
+        let (messages, _) = send(&manager, false, &[lifted(2), lifted(1)]);
+        assert!(matches!(messages[..], [CanvasMessage::ToolEnd]));
+        assert!(manager.finger.get().is_none());
+    }
+
+    #[test]
+    fn a_quick_tap_ends_its_stroke() {
+        let manager = manager(ToolKind::Annotate);
+        let events = [pressed(1, 350.0, 300.0), lifted(1)];
+        let (messages, started) = send(&manager, false, &events);
+        assert!(matches!(
+            messages[..],
+            [CanvasMessage::ToolStart(_), CanvasMessage::ToolEnd]
+        ));
+        assert!(!started);
+    }
+
+    #[test]
+    fn a_finger_takes_a_crop_handle_or_the_image() {
+        let manager = manager(ToolKind::Crop);
+        // The left side of the square is at 500 image pixels, or 125 of the screen
+        let (messages, _) = send(&manager, false, &[pressed(1, 245.0, 70.0), lifted(1)]);
+        assert!(matches!(
+            messages[..],
+            [CanvasMessage::ToolStart(_), CanvasMessage::ToolEnd]
+        ));
+        let events = [pressed(1, 600.0, 400.0), moved(1, 610.0, 420.0), lifted(1)];
+        let (messages, _) = send(&manager, false, &events);
+        let [CanvasMessage::Pan(pan)] = messages[..] else {
+            panic!("{messages:?}");
+        };
+        assert_eq!((pan.x, pan.y), (10.0, 20.0));
+        assert!(manager.crop_pan.get().is_none());
     }
 }

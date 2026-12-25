@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use cosmic::{
-    iced::{Point, Vector},
+    iced::{Point, Vector, touch::Finger},
     widget::image::Handle,
 };
 use std::fmt::{self, Debug, Formatter};
@@ -59,5 +59,10 @@ pub enum Interaction {
     #[default]
     None,
     /// Dragging to pan the viewport.
-    Panning { start: Point, start_pan: Vector },
+    Panning {
+        start: Point,
+        start_pan: Vector,
+        /// The finger that drags, or none if it is the mouse
+        finger: Option<Finger>,
+    },
 }

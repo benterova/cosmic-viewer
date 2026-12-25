@@ -10,6 +10,7 @@ use cosmic::{
     iced::{
         Rectangle, Size, Vector,
         mouse::{self, Button, Cursor, Event as MouseEvent},
+        touch::Event as TouchEvent,
     },
     widget::canvas::Cache,
 };
@@ -59,6 +60,60 @@ impl ViewerCanvas<'_> {
             image.width as f32 * scale > bounds.width || image.height as f32 * scale > bounds.height
         })
     }
+
+    /// The first finger pans like the mouse. A tap on an image that cannot move is left to
+    /// the toolkit, which turns it into a click.
+    fn update_touch(
+        &self,
+        state: &mut Interaction,
+        event: &TouchEvent,
+        bounds: Rectangle,
+    ) -> Option<Action<CanvasMessage>> {
+        match (event, &*state) {
+            (
+                TouchEvent::FingerPressed { id, .. },
+                Interaction::Panning {
+                    finger: Some(finger),
+                    ..
+                },
+            ) if id != finger => None,
+            (TouchEvent::FingerPressed { id, position }, _)
+                if self.active_tool.is_none()
+                    && bounds.contains(*position)
+                    && self.image_exceeds_bounds(bounds) =>
+            {
+                *state = Interaction::Panning {
+                    start: *position,
+                    start_pan: self.pan,
+                    finger: Some(*id),
+                };
+                // The click that would close the menu does not come after a captured press
+                Some(Action::publish(CanvasMessage::ContextMenu(None)).and_capture())
+            }
+            (
+                TouchEvent::FingerMoved { id, position },
+                Interaction::Panning {
+                    start,
+                    start_pan,
+                    finger: Some(finger),
+                },
+            ) if id == finger => Some(
+                Action::publish(CanvasMessage::Pan(*start_pan + (*position - *start)))
+                    .and_capture(),
+            ),
+            (
+                TouchEvent::FingerLifted { id, .. } | TouchEvent::FingerLost { id, .. },
+                Interaction::Panning {
+                    finger: Some(finger),
+                    ..
+                },
+            ) if id == finger => {
+                *state = Interaction::None;
+                Some(Action::capture())
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Program<CanvasMessage, Theme, Renderer> for ViewerCanvas<'_> {
@@ -71,6 +126,9 @@ impl Program<CanvasMessage, Theme, Renderer> for ViewerCanvas<'_> {
         bounds: Rectangle,
         cursor: Cursor,
     ) -> Option<Action<CanvasMessage>> {
+        if let Event::Touch(event) = event {
+            return self.update_touch(state, event, bounds);
+        }
         let position = cursor.position_in(bounds)?;
 
         match event {
@@ -83,19 +141,23 @@ impl Program<CanvasMessage, Theme, Renderer> for ViewerCanvas<'_> {
                         *state = Interaction::Panning {
                             start: position,
                             start_pan: self.pan,
+                            finger: None,
                         };
                     }
                     Some(Action::publish(CanvasMessage::ContextMenu(None)))
                 }
-                MouseEvent::CursorMoved { .. } => {
-                    if let Interaction::Panning { start, start_pan } = state {
+                MouseEvent::CursorMoved { .. } => match state {
+                    Interaction::Panning {
+                        start,
+                        start_pan,
+                        finger: None,
+                    } => {
                         let delta = Vector::new(position.x - start.x, position.y - start.y);
                         Some(Action::publish(CanvasMessage::Pan(*start_pan + delta)))
-                    } else {
-                        *state = Interaction::None;
-                        None
                     }
-                }
+                    // The toolkit moves the mouse to a resting finger for a right click
+                    _ => None,
+                },
                 MouseEvent::ButtonReleased(Button::Left) => {
                     *state = Interaction::None;
                     Some(Action::capture())
@@ -245,5 +307,81 @@ impl Program<CanvasMessage, Theme, Renderer> for ViewerCanvas<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::{
+        iced::{Point, touch::Finger},
+        widget::image::Handle,
+    };
+
+    const BOUNDS: Rectangle = Rectangle {
+        x: 100.0,
+        y: 50.0,
+        width: 800.0,
+        height: 600.0,
+    };
+
+    fn send(canvas: &ViewerCanvas<'_>, state: &mut Interaction, event: TouchEvent) -> Sent {
+        canvas
+            .update(state, &Event::Touch(event), BOUNDS, Cursor::Unavailable)
+            .map(|x| x.into_inner().0)
+    }
+
+    type Sent = Option<Option<CanvasMessage>>;
+
+    #[test]
+    fn one_finger_pans_a_zoomed_image() {
+        let image = CanvasImage {
+            handle: Handle::from_rgba(1, 1, vec![0; 4]),
+            width: 4000,
+            height: 3000,
+        };
+        let cache = Cache::new();
+        let mut canvas = ViewerCanvas {
+            image: Some(&image),
+            cache: &cache,
+            zoom: 2.0,
+            pan: Vector::new(5.0, 0.0),
+            active_tool: None,
+            select_target: None,
+            operations: &[],
+            preview: None,
+            overlay_only: false,
+        };
+        let pressed = |id, x, y| TouchEvent::FingerPressed {
+            id: Finger(id),
+            position: Point::new(x, y),
+        };
+        let moved = |id, x, y| TouchEvent::FingerMoved {
+            id: Finger(id),
+            position: Point::new(x, y),
+        };
+        let mut state = Interaction::None;
+        assert!(send(&canvas, &mut state, pressed(1, 20.0, 20.0)).is_none());
+        assert!(matches!(
+            send(&canvas, &mut state, pressed(1, 300.0, 300.0)),
+            Some(Some(CanvasMessage::ContextMenu(None)))
+        ));
+        assert!(send(&canvas, &mut state, pressed(2, 500.0, 300.0)).is_none());
+        assert!(send(&canvas, &mut state, moved(2, 700.0, 300.0)).is_none());
+        let Some(Some(CanvasMessage::Pan(pan))) = send(&canvas, &mut state, moved(1, 330.0, 290.0))
+        else {
+            panic!("the image does not move");
+        };
+        assert_eq!((pan.x, pan.y), (35.0, -10.0));
+        let lifted = TouchEvent::FingerLifted {
+            id: Finger(1),
+            position: Point::new(330.0, 290.0),
+        };
+        assert!(send(&canvas, &mut state, lifted).is_some());
+        assert!(send(&canvas, &mut state, moved(1, 400.0, 290.0)).is_none());
+
+        // Everything is on the screen, so a tap stays a tap
+        canvas.zoom = 1.0;
+        assert!(send(&canvas, &mut state, pressed(1, 300.0, 300.0)).is_none());
     }
 }
