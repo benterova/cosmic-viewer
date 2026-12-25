@@ -27,13 +27,14 @@ use std::{
     collections::HashSet,
     num::NonZeroUsize,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use style::{card, overlay_button, scrim, sheet};
 use viewer_core::{
     LoadError,
     fit::{self, Picture},
     nav::{EXTENSIONS, natural_cmp},
-    pdf::{self, Document},
+    pdf::{self, Document, Drawn},
 };
 
 const TOUCH: f32 = 48.0;
@@ -85,10 +86,12 @@ pub enum Message {
     Open(PathBuf),
     OpenedDocument(PathBuf, Result<Document, String>),
     Page(usize),
-    PageDrawn(PathBuf, usize, Option<Handle>),
+    PageDrawn(PathBuf, usize, Drawn),
     Pager(PagerEvent),
     Resized(Size),
     Scrolled(f32),
+    /// A picture was not decoded, because it was not on the screen any more
+    Skipped(PathBuf),
     Thumbnail(PathBuf, Option<Handle>),
     Wallpaper,
 }
@@ -120,6 +123,8 @@ pub struct Viewer {
     pictures: LruCache<PathBuf, Result<Picture, String>>,
     pages: LruCache<(PathBuf, usize), Handle>,
     requested: HashSet<(PathBuf, usize)>,
+    /// The picture on the screen and those beside it, for the threads that decode
+    near: Arc<Mutex<Vec<PathBuf>>>,
     shown: Option<Shown>,
     /// Started for one file, so going back from it ends the program
     single: bool,
@@ -227,11 +232,24 @@ fn app(message: Message) -> cosmic::Action<Message> {
     cosmic::Action::App(message)
 }
 
-fn decode(path: PathBuf) -> Task<Message> {
+fn is_near(near: &Mutex<Vec<PathBuf>>, path: &Path) -> bool {
+    near.lock().is_ok_and(|x| x.iter().any(|x| x == path))
+}
+
+fn decode(path: PathBuf, near: Arc<Mutex<Vec<PathBuf>>>) -> Task<Message> {
     Task::future(async move {
         let file = path.clone();
-        let picture = fit::run(move || fit::preview(&file)).await;
-        app(Message::Decoded(path, picture.map_err(|x| text_of(&x))))
+        // Somebody who swipes quickly does not wait for the pictures in between
+        let picture = fit::run(move || {
+            is_near(&near, &file)
+                .then(|| fit::preview(&file))
+                .transpose()
+        });
+        app(match picture.await {
+            Ok(Some(picture)) => Message::Decoded(path, Ok(picture)),
+            Ok(None) => Message::Skipped(path),
+            Err(err) => Message::Decoded(path, Err(text_of(&err))),
+        })
     })
 }
 
@@ -343,10 +361,27 @@ impl Viewer {
     }
 
     fn load_picture(&mut self, path: PathBuf) -> Task<Message> {
+        self.tell_near();
         if self.pictures.contains(&path) || !self.requested.insert((path.clone(), 0)) {
             return self.load_neighbors();
         }
-        decode(path)
+        decode(path, self.near.clone())
+    }
+
+    fn tell_near(&self) {
+        let mut paths = Vec::with_capacity(3);
+        if let Some(shown) = &self.shown {
+            paths.extend(
+                [-1, 1]
+                    .map(|x| self.neighbor(&shown.path, x).cloned())
+                    .into_iter()
+                    .flatten(),
+            );
+            paths.push(shown.path.clone());
+        }
+        if let Ok(mut near) = self.near.lock() {
+            *near = paths;
+        }
     }
 
     /// Once a picture is there, get those beside it ready
@@ -359,6 +394,7 @@ impl Viewer {
             let Some(document) = shown.document.clone() else {
                 return Task::none();
             };
+            document.show(page);
             let missing: Vec<usize> = [Some(page), page.checked_add(1), page.checked_sub(1)]
                 .into_iter()
                 .flatten()
@@ -369,11 +405,12 @@ impl Viewer {
             return Task::batch(missing.into_iter().map(|page| {
                 let (path, document) = (path.clone(), document.clone());
                 Task::future(async move {
-                    let handle = document.draw(page, PREVIEW).await;
-                    app(Message::PageDrawn(path, page, handle))
+                    let drawn = document.draw(page, PREVIEW).await;
+                    app(Message::PageDrawn(path, page, drawn))
                 })
             }));
         }
+        self.tell_near();
         if !self.pictures.contains(&path) {
             return Task::none();
         }
@@ -387,7 +424,7 @@ impl Viewer {
             missing
                 .into_iter()
                 .filter(|x| self.requested.insert((x.clone(), 0)))
-                .map(decode)
+                .map(|x| decode(x, self.near.clone()))
                 .collect::<Vec<_>>(),
         )
     }
@@ -444,6 +481,7 @@ impl Viewer {
         self.details = false;
         self.bars = true;
         self.requested.clear();
+        self.tell_near();
         // The grid needs the memory more than a picture that may not come back
         self.pictures.clear();
         self.pages.clear();
@@ -524,7 +562,10 @@ impl Viewer {
         let (path, page, document) = (shown.path.clone(), shown.page, shown.document.clone());
         Task::future(async move {
             let handle = if let Some(document) = document {
-                document.draw(page, pixels).await
+                match document.draw(page, pixels).await {
+                    Drawn::Page(handle) => Some(handle),
+                    Drawn::Skipped | Drawn::Failed => None,
+                }
             } else {
                 let file = path.clone();
                 fit::run(move || fit::decode(&file, pixels))
@@ -951,6 +992,7 @@ impl Application for Viewer {
             pictures: LruCache::new(few),
             pages: LruCache::new(few),
             requested: HashSet::new(),
+            near: Arc::default(),
             shown: None,
             single: false,
             bars: true,
@@ -1034,15 +1076,28 @@ impl Application for Viewer {
                     return self.load_neighbors();
                 }
             }
-            Message::PageDrawn(path, page, handle) => {
+            Message::Skipped(path) => {
+                self.requested.remove(&(path, 0));
+                // It may be on the screen again
+                return self.load_shown();
+            }
+            Message::PageDrawn(path, page, drawn) => {
                 self.requested.remove(&(path.clone(), page));
-                if let Some(shown) = self.shown.as_ref().filter(|x| x.path == path)
-                    && let Some(handle) = handle
-                    && shown.page.abs_diff(page) <= 2
-                {
-                    self.keep_shown();
-                    self.pages.put((path, page), handle);
-                    return self.load_neighbors();
+                let Some(shown) = self.shown.as_ref().filter(|x| x.path == path) else {
+                    return Task::none();
+                };
+                match drawn {
+                    Drawn::Page(handle) => {
+                        if shown.page.abs_diff(page) <= 2 {
+                            self.keep_shown();
+                            self.pages.put((path, page), handle);
+                        }
+                        return self.load_neighbors();
+                    }
+                    // It may be on the screen again
+                    Drawn::Skipped => return self.load_neighbors(),
+                    // Asking again would not help
+                    Drawn::Failed => {}
                 }
             }
             Message::Detail(path, page, pixels, handle) => {
@@ -1292,6 +1347,26 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_picture_is_asked_for_again() {
+        let mut app = viewer(9);
+        let _ = app.update(Message::Open(file(4)));
+        let _ = app.step(1);
+        let _ = app.step(1);
+        assert!(is_near(&app.near, &file(5)) && is_near(&app.near, &file(7)));
+        assert!(!is_near(&app.near, &file(4)));
+        let _ = app.update(Message::Skipped(file(4)));
+        assert!(!app.requested.contains(&(file(4), 0)));
+        // Back before the answer comes
+        let _ = app.step(-1);
+        let _ = app.step(-1);
+        assert!(app.requested.contains(&(file(4), 0)));
+        let _ = app.update(Message::Skipped(file(4)));
+        assert!(app.requested.contains(&(file(4), 0)));
+        let _ = app.close();
+        assert!(!is_near(&app.near, &file(4)));
+    }
+
+    #[test]
     fn only_zoom_needs_more_pixels() {
         let mut app = viewer(1);
         let _ = app.update(Message::Open(file(0)));
@@ -1343,8 +1418,8 @@ mod tests {
         for page in [0, 1, 2, 3, 2, 1, 2, 3, 4, 5, 4, 3, 7, 0] {
             let _ = app.update(Message::Page(page));
             while let Some((path, page)) = app.requested.iter().next().cloned() {
-                let handle = Some(Handle::from_rgba(1, 1, vec![0; 4]));
-                let _ = app.update(Message::PageDrawn(path, page, handle));
+                let drawn = Drawn::Page(Handle::from_rgba(1, 1, vec![0; 4]));
+                let _ = app.update(Message::PageDrawn(path, page, drawn));
             }
             assert!(app.pages.contains(&(path.clone(), page)), "{page}");
         }
