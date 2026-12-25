@@ -1437,9 +1437,10 @@ impl Application for CosmicViewer {
             app_themes,
             nav: NavState::new(),
             nav_bar_model: nav_bar::Model::default(),
-            // A tablet has no memory for more than the image that is edited
+            // On a tablet only the image that is edited stays, see `load_full_image`. There is room for its
+            // neighbors all the same, because the mode can change while the editor is open.
             cache: if cosmic::config::tablet_mode() {
-                ImageCache::new(2, 200)
+                ImageCache::new(20, 200)
             } else {
                 ImageCache::with_defaults()
             },
