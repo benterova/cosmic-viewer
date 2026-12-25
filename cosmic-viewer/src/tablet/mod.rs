@@ -15,6 +15,7 @@ use cosmic::{
     iced::{
         Alignment, Background, Color, ContentFit, Event, Length, Size, Subscription, event,
         keyboard::{self, Key, Modifiers, key::Named},
+        runtime::image::{Allocation, allocate},
         widget::stack,
         window,
     },
@@ -93,6 +94,7 @@ pub enum Message {
     /// A picture was not decoded, because it was not on the screen any more
     Skipped(PathBuf),
     Thumbnail(PathBuf, Option<Handle>),
+    Uploaded(Option<Allocation>),
     Wallpaper,
 }
 
@@ -121,6 +123,8 @@ pub struct Viewer {
     /// The files that a swipe goes through
     files: Vec<PathBuf>,
     pictures: LruCache<PathBuf, Result<Picture, String>>,
+    /// Keeps the pictures beside the shown one in the graphics memory, or a swipe would begin with nothing
+    uploads: Vec<Allocation>,
     pages: LruCache<(PathBuf, usize), Handle>,
     requested: HashSet<(PathBuf, usize)>,
     /// The picture on the screen and those beside it, for the threads that decode
@@ -391,6 +395,7 @@ impl Viewer {
         };
         let (path, page) = (shown.path.clone(), shown.page);
         if shown.kind == Kind::Document {
+            self.uploads.clear();
             let Some(document) = shown.document.clone() else {
                 return Task::none();
             };
@@ -420,12 +425,47 @@ impl Viewer {
             .filter(|x| kind(x) == Some(Kind::Picture) && !self.pictures.contains(*x))
             .cloned()
             .collect();
+        let mut tasks: Vec<_> = missing
+            .into_iter()
+            .filter(|x| self.requested.insert((x.clone(), 0)))
+            .map(|x| decode(x, self.near.clone()))
+            .collect();
+        tasks.push(self.upload_neighbors());
+        Task::batch(tasks)
+    }
+
+    /// The picture as it is drawn, unless it moves
+    fn still(&self, path: &Path) -> Option<&Handle> {
+        match self.pictures.peek(path)? {
+            Ok(x) if x.frames.is_none() => Some(&x.handle),
+            _ => None,
+        }
+    }
+
+    fn beside(&self) -> Vec<Handle> {
+        let Some(shown) = &self.shown else {
+            return Vec::new();
+        };
+        [1, -1]
+            .into_iter()
+            .filter_map(|x| self.neighbor(&shown.path, x))
+            .filter_map(|x| self.still(x).cloned())
+            .collect()
+    }
+
+    fn upload_neighbors(&mut self) -> Task<Message> {
+        let mut beside = self.beside();
+        let shown = self.shown.as_ref().and_then(|x| self.still(&x.path));
+        let shown = shown.map(Handle::id);
+        self.uploads.retain(|x| {
+            let id = x.handle().id();
+            Some(id) == shown || beside.iter().any(|x| x.id() == id)
+        });
+        beside.retain(|x| self.uploads.iter().all(|y| y.handle().id() != x.id()));
         Task::batch(
-            missing
+            beside
                 .into_iter()
-                .filter(|x| self.requested.insert((x.clone(), 0)))
-                .map(|x| decode(x, self.near.clone()))
-                .collect::<Vec<_>>(),
+                .map(|x| allocate(x).map(|x| app(Message::Uploaded(x.ok())))),
         )
     }
 
@@ -483,6 +523,7 @@ impl Viewer {
         self.requested.clear();
         self.tell_near();
         // The grid needs the memory more than a picture that may not come back
+        self.uploads.clear();
         self.pictures.clear();
         self.pages.clear();
         // SAFETY: it only gives unused memory back
@@ -990,6 +1031,7 @@ impl Application for Viewer {
             loading: HashSet::new(),
             files: Vec::new(),
             pictures: LruCache::new(few),
+            uploads: Vec::new(),
             pages: LruCache::new(few),
             requested: HashSet::new(),
             near: Arc::default(),
@@ -1054,6 +1096,16 @@ impl Application for Viewer {
                 self.thumbnails.put(path, handle);
                 return self.load_thumbnails();
             }
+            Message::Uploaded(Some(upload)) => {
+                // It may be too late
+                let id = upload.handle().id();
+                if self.beside().iter().any(|x| x.id() == id)
+                    && self.uploads.iter().all(|x| x.handle().id() != id)
+                {
+                    self.uploads.push(upload);
+                }
+            }
+            Message::Uploaded(None) => {}
             Message::Open(path) => {
                 self.bars = true;
                 return self.open(path);
@@ -1344,6 +1396,33 @@ mod tests {
                 assert!(app.pictures.contains(path), "{}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn only_neighbors_stay_uploaded() {
+        let mut app = viewer(9);
+        let _ = app.update(Message::Open(file(4)));
+        decode_all(&mut app);
+        // What the renderer does
+        let upload = |app: &mut Viewer| {
+            for handle in app.beside() {
+                // SAFETY: nothing is drawn here
+                let upload =
+                    unsafe { cosmic::iced::core::image::allocate(&handle, Size::new(1, 1)) };
+                let _ = app.update(Message::Uploaded(Some(upload)));
+            }
+        };
+        upload(&mut app);
+        upload(&mut app);
+        assert_eq!(app.uploads.len(), 2);
+        let _ = app.step(1);
+        // The one that is shown now, but not the one two pictures away
+        assert_eq!(app.uploads.len(), 1);
+        decode_all(&mut app);
+        upload(&mut app);
+        assert_eq!(app.uploads.len(), 3);
+        let _ = app.close();
+        assert!(app.uploads.is_empty());
     }
 
     #[test]
