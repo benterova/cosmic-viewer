@@ -109,6 +109,8 @@ struct Shown {
     detail: Option<(usize, Handle)>,
     /// Pixels of the longest side that are asked for
     wanted: u32,
+    /// While the editor is open: what `wanted` was before
+    editing: Option<u32>,
 }
 
 pub struct Viewer {
@@ -344,6 +346,7 @@ impl Viewer {
             error: None,
             detail: None,
             wanted: 0,
+            editing: None,
         });
         self.menu = false;
         self.details = false;
@@ -394,6 +397,7 @@ impl Viewer {
             return Task::none();
         };
         let (path, page) = (shown.path.clone(), shown.page);
+        let shown_editing = shown.editing.is_some();
         if shown.kind == Kind::Document {
             self.uploads.clear();
             let Some(document) = shown.document.clone() else {
@@ -416,7 +420,8 @@ impl Viewer {
             }));
         }
         self.tell_near();
-        if !self.pictures.contains(&path) {
+        // The editor needs the memory now
+        if shown_editing || !self.pictures.contains(&path) {
             return Task::none();
         }
         let missing: Vec<PathBuf> = [1, -1]
@@ -956,7 +961,9 @@ impl Viewer {
     /// The desktop's viewer has the tools for editing
     fn edit(&mut self) {
         self.menu = false;
-        let Some(shown) = &self.shown else { return };
+        let Some(shown) = &mut self.shown else {
+            return;
+        };
         let child = std::env::current_exe().and_then(|x| {
             std::process::Command::new(x)
                 .arg("--edit")
@@ -966,12 +973,28 @@ impl Viewer {
         match child {
             // Somebody has to wait for it, or it stays as a zombie
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-            Err(err) => self.notice = Some(err.to_string()),
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                return;
+            }
         }
+        // The editor holds the whole photo, so only what is on the screen stays here
+        shown.editing = Some(shown.wanted);
+        shown.detail = None;
+        shown.wanted = 0;
+        let picture = self.pictures.pop_entry(&shown.path);
+        self.pictures.clear();
+        if let Some((path, picture)) = picture {
+            self.pictures.put(path, picture);
+        }
+        self.uploads.clear();
+        // SAFETY: it only gives unused memory back
+        unsafe { libc::malloc_trim(0) };
     }
 
-    /// Load the picture again if it was edited
+    /// Load the picture again if it was edited, and get back what was dropped for the editor
     fn check_change(&mut self) -> Task<Message> {
+        let editing = self.shown.as_mut().and_then(|x| x.editing.take());
         if let Some(shown) = &mut self.shown
             && let Some(Ok(picture)) = self.pictures.peek(&shown.path)
             && shown.path.metadata().and_then(|x| x.modified()).ok() != picture.modified
@@ -983,7 +1006,10 @@ impl Viewer {
             self.thumbnails.pop(&path);
             return self.load_picture(path);
         }
-        Task::none()
+        match editing {
+            Some(pixels) => Task::batch([self.load_shown(), self.sharpen(pixels)]),
+            None => Task::none(),
+        }
     }
 
     fn key(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
