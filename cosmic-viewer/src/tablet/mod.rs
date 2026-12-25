@@ -47,8 +47,8 @@ const FOLDER_HEIGHT: f32 = 72.0;
 const TILE_GAP: f32 = 6.0;
 const TILE: f32 = 190.0;
 const THUMBNAIL: u32 = 320;
-/// 200 small pictures are about 60 MB
-const MAX_THUMBNAILS: usize = 200;
+/// 96 small pictures are about 30 MB. The window shows less than half of them at once.
+const MAX_THUMBNAILS: usize = 96;
 /// Pixels of the longest side of a page at zoom 1. Pictures know better what the screen needs.
 const PREVIEW: u32 = 2048;
 /// 4096 by 3072 pixels are 48 MB
@@ -311,13 +311,20 @@ impl Viewer {
         let (first, last) = self.visible();
         let columns = self.columns();
         let (_, files) = self.parts();
-        let missing: Vec<Entry> = files
+        let visible: Vec<Entry> = files
             .iter()
             .skip(first * columns)
             .take((last - first) * columns)
+            .cloned()
+            .collect();
+        // What the grid shows is the last to go
+        for entry in &visible {
+            self.thumbnails.promote(&entry.path);
+        }
+        let missing: Vec<Entry> = visible
+            .into_iter()
             .filter(|x| !self.thumbnails.contains(&x.path) && !self.loading.contains(&x.path))
             .take(LOADERS.saturating_sub(self.loading.len()))
-            .cloned()
             .collect();
         Task::batch(missing.into_iter().map(|entry| {
             self.loading.insert(entry.path.clone());
@@ -1449,6 +1456,35 @@ mod tests {
         assert_eq!(app.uploads.len(), 3);
         let _ = app.close();
         assert!(app.uploads.is_empty());
+    }
+
+    #[test]
+    fn visible_thumbnails_stay() {
+        let mut app = viewer(0);
+        let folder = PathBuf::from("/none");
+        app.folder = Some(folder.clone());
+        let entries = (0..500)
+            .map(|i| Entry {
+                kind: Kind::Picture,
+                name: String::new(),
+                path: file(i),
+            })
+            .collect();
+        let _ = app.update(Message::Listed(folder, entries));
+        let load = |app: &mut Viewer| {
+            while let Some(path) = app.loading.iter().next().cloned() {
+                let _ = app.update(Message::Thumbnail(path, None));
+            }
+        };
+        load(&mut app);
+        // Down and back up, until the first ones would be the oldest
+        for y in [300.0, 0.0, 600.0, 0.0, 1200.0, 0.0, 1800.0, 0.0, 2400.0] {
+            let _ = app.update(Message::Scrolled(y));
+            load(&mut app);
+        }
+        assert_eq!(app.thumbnails.len(), MAX_THUMBNAILS);
+        assert!(app.thumbnails.contains(&file(0)));
+        assert!(!app.thumbnails.contains(&file(499)));
     }
 
     #[test]
